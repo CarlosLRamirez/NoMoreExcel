@@ -5,6 +5,13 @@ Todas las versiones notables de NoMoreExcel.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es/1.1.0/)
 y el proyecto usa [SemVer](https://semver.org/lang/es/).
 
+## [1.18.1] - 2026-11-28
+
+### Corregido
+- **MCP:** `registrar_movimientos` marcaba como "posible duplicado" un gasto cuando existía la pata
+  de una transferencia con la misma cuenta, fecha y monto, y al confirmar lo omitía. Ahora el
+  duplicado solo se busca entre gastos e ingresos.
+
 ## [1.18.0] - 2026-11-28
 
 ### Añadido

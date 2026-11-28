@@ -210,7 +210,8 @@ const registrar_movimientos = (args, userId) => {
   if (validas.length > 0) {
     const fechas = validas.map((f) => f.fecha).sort();
     const existentes = {};
-    movimientosEnRango(userId, fechas[0], fechas[fechas.length - 1]).forEach((m) => {
+    // Solo gastos e ingresos: la pata de una transferencia con el mismo monto no es un gasto repetido.
+    movimientosEnRango(userId, fechas[0], fechas[fechas.length - 1], "tipo != 'transferencia'").forEach((m) => {
       const k = [m.getString("cuenta"), m.getString("fecha").slice(0, 10), m.getInt("monto")].join("|");
       (existentes[k] = existentes[k] || []).push(m);
     });
