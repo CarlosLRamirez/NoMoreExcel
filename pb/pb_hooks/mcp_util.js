@@ -310,7 +310,10 @@ const guardarPresupuesto = (tx, userId, categoriaId, mes, monto) => {
 // ---------------------------------------------------------------- meses
 
 const mesValido = (s) => typeof s === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(s);
-const mesActual = () => hoy().slice(0, 7);
+// Mes actual en hora de Guatemala (UTC-6 fijo, sin horario de verano), igual que
+// mesActualGuatemala() de la app, para que el MCP y la pantalla vean el mismo mes.
+const OFFSET_GUATEMALA_HORAS = -6;
+const mesActual = () => new Date(Date.now() + OFFSET_GUATEMALA_HORAS * 3600 * 1000).toISOString().slice(0, 7);
 const sumarMes = (ym, n) => {
   const d = new Date(Date.UTC(parseInt(ym.slice(0, 4), 10), parseInt(ym.slice(5, 7), 10) - 1 + n, 1));
   return d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");

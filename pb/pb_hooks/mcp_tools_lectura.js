@@ -23,8 +23,8 @@ const mesDe = (args) => {
   return mes;
 };
 
-// Ids de las categorías excluidas del presupuesto (ajustes de patrimonio, etc.).
-const idsExcluidas = (categorias) => new Set(categorias.filter((c) => c.excluir_presupuesto).map((c) => c.id));
+// Ids de las categorías excluidas del presupuesto (marca o ajustes de conciliación), igual que la app.
+const idsExcluidas = C.idsExcluidas;
 
 // Categorías de grupos que el usuario quiere dejar fuera (por nombre de grupo).
 const idsDeGrupos = (d, nombres) => {
@@ -49,14 +49,14 @@ const resumen_mes = (args, userId) => {
 
   const saldos = C.saldosPorCuenta(d.cuentas, d.movimientos);
   const pat = C.patrimonio(saldos, d.settings, d.movimientos);
-  const disp = C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, excluidas);
+  const disp = C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, excluidas, d.cuentas);
   const bal = C.balancesCategoria(d.movimientos, d.presupuestos, mes, d.settings, d.cuentas);
   const delMes = C.ingresoVsGastoPorMes(d.movimientos, d.settings, excluidas).filter((m) => m.mes === mes)[0] || { ingreso: 0, gasto: 0 };
 
   let asignadoCategorias = 0;
   const sobregastadas = [];
   d.categorias
-    .filter((c) => c.tipo === "gasto" && !c.excluir_presupuesto)
+    .filter((c) => c.tipo === "gasto" && !excluidas.has(c.id))
     .forEach((c) => {
       const b = bal[c.id];
       if (!b) return;
@@ -74,6 +74,7 @@ const resumen_mes = (args, userId) => {
     disponible_para_asignar: {
       disponible: centsToStr(disp.disponible),
       arrastrado_de_meses_anteriores: centsToStr(disp.arrastrado),
+      sobregasto_de_meses_anteriores: centsToStr(disp.sobregastoAnterior),
       ingresos_del_mes: centsToStr(disp.ingresosMes),
       asignado_en_el_mes: centsToStr(disp.asignadoMes),
     },
@@ -95,21 +96,34 @@ const resumen_presupuesto = (args, userId) => {
   const base = (d.settings && d.settings.moneda_base) || "GTQ";
   const excluidas = idsExcluidas(d.categorias);
   const bal = C.balancesCategoria(d.movimientos, d.presupuestos, mes, d.settings, d.cuentas);
-  const disp = C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, args.incluir_excluidas ? new Set() : excluidas);
+  // Las excluidas nunca entran en disponible_para_asignar ni en los totales; con
+  // incluir_excluidas solo se listan aparte (igual que "Incluir ocultas" en la app).
+  const disp = C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, excluidas, d.cuentas);
   const nombreGrupo = {};
   d.grupos.forEach((g) => (nombreGrupo[g.id] = g.nombre));
 
   const porGrupo = {};
   const orden = [];
+  const listaExcluidas = [];
   let totAsig = 0;
   let totGast = 0;
   let totDisp = 0;
   d.categorias
-    .filter((c) => c.tipo === "gasto" && (args.incluir_excluidas || !c.excluir_presupuesto))
+    .filter((c) => c.tipo === "gasto")
     .forEach((c) => {
       const b = bal[c.id] || { asignadoMes: 0, gastadoMes: 0, disponible: 0 };
       const vacia = b.asignadoMes === 0 && b.gastadoMes === 0 && b.disponible === 0;
       if (vacia && (!args.incluir_vacias || !c.activa)) return;
+      if (excluidas.has(c.id)) {
+        if (args.incluir_excluidas)
+          listaExcluidas.push({
+            categoria: c.nombre,
+            asignado: centsToStr(b.asignadoMes),
+            gastado: centsToStr(b.gastadoMes),
+            disponible_acumulado: centsToStr(b.disponible),
+          });
+        return;
+      }
       const g = nombreGrupo[c.grupo] || "Sin grupo";
       if (!porGrupo[g]) {
         porGrupo[g] = { grupo: g, asig: 0, gast: 0, disp: 0, categorias: [] };
@@ -132,10 +146,12 @@ const resumen_presupuesto = (args, userId) => {
     mes,
     moneda: base,
     disponible_para_asignar: centsToStr(disp.disponible),
+    sobregasto_de_meses_anteriores: centsToStr(disp.sobregastoAnterior),
     total_asignado: centsToStr(totAsig),
     total_gastado: centsToStr(totGast),
     total_disponible_acumulado: centsToStr(totDisp),
-    nota: "'gastado' incluye los abonos a capital de préstamos con categoría de pago; 'disponible_acumulado' arrastra lo no gastado de meses anteriores.",
+    nota:
+      "'gastado' incluye los abonos a capital de préstamos con categoría de pago. 'disponible_acumulado' arrastra el saldo positivo de meses anteriores; un saldo negativo se reinicia a 0 al cerrar el mes y su monto se descuenta de 'disponible_para_asignar' desde el mes siguiente ('sobregasto_de_meses_anteriores'). Solo cuentan ingresos confirmados. Las categorías excluidas nunca entran en las cifras; con incluir_excluidas se listan aparte en 'categorias_excluidas'.",
     grupos: orden.map((g) => ({
       grupo: g,
       asignado: centsToStr(porGrupo[g].asig),
@@ -143,6 +159,7 @@ const resumen_presupuesto = (args, userId) => {
       disponible_acumulado: centsToStr(porGrupo[g].disp),
       categorias: porGrupo[g].categorias,
     })),
+    categorias_excluidas: args.incluir_excluidas ? listaExcluidas : undefined,
   };
 };
 
@@ -209,7 +226,10 @@ const TOOLS = [
       properties: {
         mes: MES,
         incluir_vacias: { type: "boolean", description: "Incluye categorías activas sin movimiento ni asignación." },
-        incluir_excluidas: { type: "boolean", description: "Incluye las categorías excluidas del presupuesto." },
+        incluir_excluidas: {
+          type: "boolean",
+          description: "Lista aparte las categorías excluidas del presupuesto (no cambia los totales ni el disponible para asignar).",
+        },
       },
       additionalProperties: false,
     },

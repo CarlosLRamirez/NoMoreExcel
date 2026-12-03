@@ -40,11 +40,11 @@ const conCambios = (presupuestos, mes, cambios) => {
 
 // Estado antes/después de un conjunto de cambios en un mes.
 const efecto = (d, mes, cambios) => {
-  const excluidas = new Set(d.categorias.filter((c) => c.excluir_presupuesto).map((c) => c.id));
+  const excluidas = C.idsExcluidas(d.categorias);
   const nuevos = conCambios(d.presupuestos, mes, cambios);
   return {
-    dispAntes: C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, excluidas).disponible,
-    dispDespues: C.disponibleParaAsignar(d.movimientos, nuevos, mes, d.settings, excluidas).disponible,
+    dispAntes: C.disponibleParaAsignar(d.movimientos, d.presupuestos, mes, d.settings, excluidas, d.cuentas).disponible,
+    dispDespues: C.disponibleParaAsignar(d.movimientos, nuevos, mes, d.settings, excluidas, d.cuentas).disponible,
     balAntes: C.balancesCategoria(d.movimientos, d.presupuestos, mes, d.settings, d.cuentas),
     balDespues: C.balancesCategoria(d.movimientos, nuevos, mes, d.settings, d.cuentas),
   };
@@ -138,10 +138,12 @@ const cubrir_sobregastos = (args, userId) => {
   const mes = mesDe(args.mes);
   const d = cargarDatos(userId);
   const bal = C.balancesCategoria(d.movimientos, d.presupuestos, mes, d.settings, d.cuentas);
+  const excluidas = C.idsExcluidas(d.categorias);
   const cambios = {};
   const nombres = {};
+  // Como el negativo de meses anteriores se reinicia a 0, solo cubre el sobregasto de `mes`.
   d.categorias
-    .filter((c) => c.tipo === "gasto" && !c.excluir_presupuesto)
+    .filter((c) => c.tipo === "gasto" && !excluidas.has(c.id))
     .forEach((c) => {
       const b = bal[c.id];
       if (b && b.disponible < 0) {

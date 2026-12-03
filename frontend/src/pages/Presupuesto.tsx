@@ -12,15 +12,18 @@ import {
   useAssignSpent,
   useSettings,
 } from "../hooks/queries";
-import { balancesCategoria, disponibleParaAsignar } from "../lib/finance";
+import { balancesCategoria, disponibleParaAsignar, idsExcluidas } from "../lib/finance";
+import { mesActualGuatemala } from "../lib/fechas";
 import { formatMoney, parseAmountToCents, centsToInput } from "../lib/money";
 import { presupuestoToCsv, type PresupuestoCsvRow } from "../lib/csv";
 import type { Categoria } from "../lib/types";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { PresupuestoMovil } from "../components/PresupuestoMovil";
 import { AsignarDisponible } from "../components/AsignarDisponible";
+import { ExcluidasResumen } from "../components/ExcluidasResumen";
 
-const curMonth = () => new Date().toISOString().slice(0, 7);
+const curMonth = () => mesActualGuatemala();
+const AVISO_SOBREGASTO = "Sobregasto: se descontará de Disponible para asignar del mes siguiente";
 const shiftMonth = (mes: string, delta: number) => {
   const [y, m] = mes.split("-").map(Number);
   const d = new Date(y, m - 1 + delta, 1);
@@ -80,18 +83,22 @@ export function Presupuesto() {
   };
 
   const base = settings?.moneda_base ?? "GTQ";
-  const excluidasIds = new Set(
-    incluirOcultas ? [] : categorias.filter((c) => c.excluir_presupuesto).map((c) => c.id)
-  );
-  const disp = disponibleParaAsignar(movimientos, allPresupuestos, mes, settings ?? null, excluidasIds);
+  // Las categorías excluidas nunca entran en las cifras, con el interruptor en cualquier
+  // posición: "Incluir ocultas" solo muestra su sección aparte (ExcluidasResumen).
+  const excluidasIds = idsExcluidas(categorias);
+  const disp = disponibleParaAsignar(movimientos, allPresupuestos, mes, settings ?? null, excluidasIds, cuentas);
   const balMap = balancesCategoria(movimientos, allPresupuestos, mes, settings ?? null, cuentas);
   const bal = (id: string) =>
     balMap.get(id) ?? { asignadoMes: 0, gastadoMes: 0, disponible: 0 };
   const budgetMap = new Map(presupuestos.map((p) => [p.categoria, p.monto]));
 
-  const catsGasto = categorias.filter(
-    (c) => c.tipo === "gasto" && (incluirOcultas || !c.excluir_presupuesto)
-  );
+  const catsGasto = categorias.filter((c) => c.tipo === "gasto" && !excluidasIds.has(c.id));
+  const catsExcluidas = categorias
+    .filter((c) => c.tipo === "gasto" && excluidasIds.has(c.id))
+    .sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0));
+  const excluidasResumen = incluirOcultas ? (
+    <ExcluidasResumen cats={catsExcluidas} bal={bal} base={base} />
+  ) : null;
   const catsDe = (gid: string) =>
     catsGasto.filter((c) => (c.grupo || "") === gid).sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0));
 
@@ -115,7 +122,8 @@ export function Presupuesto() {
   // Cubre los sobregastos (YNAB "cover overspending"): a cada categoría visible con disponible
   // acumulado NEGATIVO le sube lo asignado este mes justo para dejarla en 0. Nunca baja una
   // asignación, así que no toca ahorros ni fondos acumulados (antes ponía asignado = gastado
-  // en todas y borraba, p. ej., lo asignado a "Ahorro" en un mes sin gasto).
+  // en todas y borraba, p. ej., lo asignado a "Ahorro" en un mes sin gasto). Como el negativo
+  // de meses anteriores se reinicia a 0, solo cubre el sobregasto del mes visto.
   const cubrirSobregastos = async () => {
     const items = catsGasto
       .map((c) => ({ c, b: bal(c.id) }))
@@ -159,6 +167,11 @@ export function Presupuesto() {
           <button className="link" onClick={() => verMovimientos(c.id)} title="Ver movimientos del mes">
             {c.nombre}
           </button>
+          {disponible < 0 && (
+            <div className="neg" style={{ fontSize: 12 }} title={AVISO_SOBREGASTO} data-testid="presupuesto-aviso-sobregasto">
+              ⚠ {AVISO_SOBREGASTO}
+            </div>
+          )}
         </td>
         <td className="num">
           <input
@@ -171,7 +184,10 @@ export function Presupuesto() {
           />
         </td>
         <td className="num">{formatMoney(gastadoMes, base)}</td>
-        <td className={"num " + (disponible < 0 ? "neg" : disponible > 0 ? "pos" : "muted")}>
+        <td
+          className={"num " + (disponible < 0 ? "neg" : disponible > 0 ? "pos" : "muted")}
+          title={disponible < 0 ? AVISO_SOBREGASTO : undefined}
+        >
           {formatMoney(disponible, base)}
         </td>
         <td>
@@ -263,6 +279,26 @@ export function Presupuesto() {
     ...(sinGrupo.length ? [{ id: "", nombre: "Sin grupo", cats: sinGrupo }] : []),
   ];
 
+  // Componentes de "Disponible para asignar" (FR5.1). El sobregasto de meses anteriores ya
+  // viene descontado en lo que llega del mes anterior.
+  const detalleDisp = (
+    <>
+      <p className="muted" style={{ margin: "4px 0 0" }} data-testid="presupuesto-disponible-detalle">
+        Del mes anterior {formatMoney(disp.arrastrado, base)}
+        {disp.sobregastoAnterior > 0 &&
+          ` (incluye −${formatMoney(disp.sobregastoAnterior, base)} de sobregasto de meses anteriores)`}{" "}
+        + ingresos confirmados de {monthLabel(mes)} {formatMoney(disp.ingresosMes, base)} − asignado en{" "}
+        {monthLabel(mes)} {formatMoney(disp.asignadoMes, base)}. Lo que no asignes se acumula al mes siguiente.
+      </p>
+      {disp.ingresosSinConfirmarMes > 0 && (
+        <p className="muted" style={{ margin: "4px 0 0" }} data-testid="presupuesto-ingresos-sin-confirmar">
+          Ingresos sin confirmar este mes: {formatMoney(disp.ingresosSinConfirmarMes, base)} (no cuentan hasta
+          confirmarlos)
+        </p>
+      )}
+    </>
+  );
+
   // Botón + panel para repartir lo que queda en "Disponible para asignar".
   const asignarDisp = (
     <>
@@ -303,6 +339,7 @@ export function Presupuesto() {
               ⚠ Estás asignando más de lo que tienes disponible.
             </div>
           )}
+          {detalleDisp}
           <div className="bm-totales">
             <span>Asignado {formatMoney(totalBudget, base)}</span>
             <span>Gastado {formatMoney(totalSpent, base)}</span>
@@ -318,6 +355,7 @@ export function Presupuesto() {
           onGuardar={(categoria, monto) => setPres.mutateAsync({ categoria, mes, monto })}
           onVerMovimientos={verMovimientos}
         />
+        {excluidasResumen}
         <details className="bm-acciones">
           <summary>Más acciones</summary>
           <div>{acciones}</div>
@@ -341,11 +379,7 @@ export function Presupuesto() {
         <div className={"stat " + (disp.disponible < 0 ? "neg" : "pos")}>
           {formatMoney(disp.disponible, base)}
         </div>
-        <p className="muted" style={{ margin: "4px 0 0" }}>
-          Del mes anterior {formatMoney(disp.arrastrado, base)} + ingresos de {monthLabel(mes)}{" "}
-          {formatMoney(disp.ingresosMes, base)} − asignado en {monthLabel(mes)}{" "}
-          {formatMoney(disp.asignadoMes, base)}. Lo que no asignes se acumula al mes siguiente.
-        </p>
+        {detalleDisp}
         {asignarDisp}
         {disp.disponible < 0 && (
           <div className="error" style={{ marginBottom: 0 }}>
@@ -428,6 +462,8 @@ export function Presupuesto() {
           </tbody>
         </table>
       </div>
+
+      {excluidasResumen}
     </div>
   );
 }
