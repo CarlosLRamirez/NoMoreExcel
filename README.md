@@ -174,7 +174,7 @@ Implementadas en `pb/pb_hooks/`:
 - `POST /api/import` — importación de movimientos **todo-o-nada** (transacción). Resuelve `cuenta`/`categoria` por nombre (si no existen, **falla** con reporte de errores por fila), convierte `monto` decimal → centavos enteros, valida transferencias balanceadas por `transfer_id`.
 - `POST /api/budget/set` — fija (upsert) el presupuesto de una categoría para un mes. Body `{ categoria, mes (YYYY-MM), monto (centavos) }`. `monto=0` elimina el registro. Único por `(usuario, categoria, mes)`.
 - `POST /api/budget/copy` — copia (atómico) los presupuestos del mes anterior al mes indicado. Body `{ mes (YYYY-MM) }`. Sobrescribe los montos del mes destino para las categorías presupuestadas el mes previo.
-- `POST /api/reconcile` — conciliación estilo **YNAB** (atómica). Body `{ cuenta, saldo_real (centavos), fecha? }`. Compara el **saldo confirmado** (suma de movimientos con `conciliado=true`) con el saldo real del banco; si difieren crea un movimiento de **ajuste** (categoría "Ajuste de conciliación"), y marca como `reconciliado` (bloqueado) todos los confirmados. Los movimientos sin confirmar (flotantes) no se tocan.
+- `POST /api/reconcile` — conciliación estilo **YNAB** (atómica). Body `{ cuenta, saldo_real (centavos), fecha? }`. Compara el **saldo confirmado** (suma de movimientos con `conciliado=true`) con el saldo real del banco; si difieren crea un movimiento de **ajuste** (categoría "Ajuste de conciliación", que se crea como excluida del presupuesto y no cambia "Disponible para asignar"), y marca como `reconciliado` (bloqueado) todos los confirmados. Los movimientos sin confirmar (flotantes) no se tocan.
 
 ### Conciliación (modelo YNAB)
 
@@ -185,12 +185,18 @@ Implementadas en `pb/pb_hooks/`:
 
 ### Dinero disponible para asignar y alertas
 
-- **Disponible para asignar (modelo YNAB)**: el ingreso queda disponible **el mes en que se recibe** y lo que **no asignas se acumula** (rollover) a los meses siguientes. Para el mes M: `Disponible = arrastrado del mes anterior + ingresos de M − asignado en M`, equivalente a `Σ ingresos con fecha ≤ fin de M − Σ presupuestos de meses ≤ M`. Negativo = asignaste de más (rojo en el panel de Presupuesto, que muestra el desglose). Cálculo en `frontend/src/lib/finance.ts` (`disponibleParaAsignar`). No hay paso manual de "disponibilizar": para guardar dinero de un mes para el siguiente, simplemente no lo asignas y se acumula.
+- **Disponible para asignar (modelo YNAB)**: el ingreso queda disponible **el mes en que se recibe** y lo que **no asignas se acumula** (rollover) a los meses siguientes. Para el mes M: `Disponible = Σ ingresos confirmados con mes efectivo ≤ M − Σ presupuestos de categorías incluidas de meses ≤ M − Σ sobregasto de categorías incluidas de meses < M`. Negativo = asignaste más de lo que tienes (rojo en el panel de Presupuesto, que muestra el desglose). Cálculo en `frontend/src/lib/finance.ts` (`disponibleParaAsignar`). No hay paso manual de "disponibilizar": para guardar dinero de un mes para el siguiente, simplemente no lo asignas y se acumula.
+  - Solo cuentan los ingresos marcados **Confirmado** (`conciliado=true`). Los que aún no lo están no suman; la tarjeta muestra aparte "Ingresos sin confirmar este mes".
+  - El **sobregasto** de un mes (lo que una categoría gastó de más al cerrar el mes) se descuenta a partir del mes siguiente. El del mes en curso no lo reduce hasta que el mes termina; mientras tanto la categoría se ve en rojo con un aviso.
+  - El mes "actual" se calcula en hora de Guatemala (`America/Guatemala`, UTC-6).
 - **Ingreso para el próximo mes** (`movimientos.ingreso_proximo_mes`): un ingreso recibido a fin de mes (p. ej. salario el día 28) que en realidad financia el mes siguiente se marca con este flag. Mantiene su **fecha real**, pero queda disponible para asignar el **mes siguiente** (no el de su fecha). Los ingresos chicos de inicio de mes se dejan sin marcar y cuentan en su propio mes.
-- **Saldo acumulado por categoría (sinking funds)**: en el panel de Presupuesto, la columna "Disponible" de cada categoría es el saldo rodante `Σ asignado − Σ gastado` de todos los meses ≤ mes (lo no gastado se acumula). Cálculo en `balancesCategoria`.
+- **Saldo acumulado por categoría (sinking funds)**: en el panel de Presupuesto, la columna "Disponible" de cada categoría es `máx(0, disponible del mes anterior) + asignado − gastado`. Lo no gastado **se acumula**; un saldo **negativo no se arrastra**: la categoría vuelve a Q0.00 y ese monto se descuenta de "Disponible para asignar" del mes siguiente. Cálculo en `balancesCategoria`.
+  - Identidad que se cumple siempre para las categorías incluidas: `Disponible para asignar + Σ disponible de las categorías = Σ ingresos confirmados − Σ gastos` (acumulados hasta el mes).
+  - Un gasto sin categoría cuenta como una categoría más: si nadie le asignó dinero, se descuenta de "Disponible para asignar" el mes siguiente, aunque no tenga fila en la tabla.
 - **"Asignar lo disponible…"**: aparece en la tarjeta de *Disponible para asignar* cuando sobra dinero. Eliges una o varias categorías (con buscador); con una se lleva todo y con varias se reparte en partes iguales al centavo (editables, con un contador de lo que falta repartir). Se suma a lo ya asignado en el mes.
-- **"Cubrir sobregastos"**: a cada categoría con disponible acumulado negativo le sube lo asignado este mes justo para dejarla en 0 (YNAB "cover overspending"). Nunca baja una asignación: no toca categorías con saldo positivo, como un ahorro o un fondo para metas. Montos en centavos enteros de moneda base, así que los gastos en USD cuadran exacto en 0.
-- **Categorías excluidas** (`categorias.excluir_presupuesto`) no entran en sumas de presupuesto, ni en el reporte de gasto por categoría, ni en "Disponible para asignar", ni en el reporte ingreso vs gasto; hay un toggle "Incluir ocultas". Útiles para **ajustes de patrimonio / puesta al día**: un ingreso en la categoría "Ajuste de patrimonio" (excluida) sube el saldo/patrimonio y queda registrado, pero no afecta presupuesto ni reportes.
+- **"Cubrir sobregastos"**: a cada categoría en negativo **en el mes visto** le sube lo asignado este mes justo para dejarla en 0 (YNAB "cover overspending"). Nunca baja una asignación: no toca categorías con saldo positivo, como un ahorro o un fondo para metas. El monto cubierto baja "Disponible para asignar" de ese mes, y la categoría ya no produce sobregasto al cerrar. El sobregasto de meses anteriores ya se descontó solo: no hace falta cubrirlo otra vez (se contaría dos veces). Montos en centavos enteros de moneda base, así que los gastos en USD cuadran exacto en 0.
+- **Categorías excluidas** (`categorias.excluir_presupuesto`, y la categoría "Ajuste de conciliación") **nunca** afectan "Disponible para asignar", "Presupuestado", "Gastado" ni "Disponible", ni el reporte de gasto por categoría ni el de ingreso vs gasto. El toggle "Incluir ocultas" del Presupuesto **no cambia ninguna cifra**: solo muestra una sección aparte, de solo lectura, con las categorías excluidas y sus propios totales (también en el servidor MCP: `resumen_presupuesto` con `incluir_excluidas` las lista en `categorias_excluidas`). Útiles para **gastos extraordinarios que te van a reponer** y para **ajustes de patrimonio / puesta al día**: un ingreso en la categoría "Ajuste de patrimonio" (excluida) sube el saldo/patrimonio y queda registrado, pero no afecta presupuesto ni reportes.
+- **Moneda**: los montos en USD se convierten con el `tc_base` guardado en cada movimiento (no con la tasa global vigente), así que cambiar la tasa no reescribe meses pasados. Si un movimiento no tiene `tc_base`, se usa la tasa global.
 - **Alertas** (en el Resumen, `components/Alertas.tsx`): dinero sin asignar / sobre-asignado, movimientos sin categoría, categorías que se pasaron del presupuesto del mes, y tipo de cambio USD sin configurar habiendo cuentas en USD.
 
 El **balance por cuenta, patrimonio neto y reportes** se computan (no se guardan) en el frontend con aritmética entera (`frontend/src/lib/finance.ts`). La **exportación CSV** se genera en el cliente (`frontend/src/lib/csv.ts`).
@@ -219,7 +225,11 @@ Si en un mes gastas más de lo que te entró, eso se refleja en:
 1. El **patrimonio**, que baja (financiaste la diferencia con deuda), y
 2. El **saldo de la categoría**, que queda **negativo y se arrastra** al mes siguiente (la lógica de saldo acumulado funciona en ambos sentidos).
 
-Ojo: sobre**gastar** no es lo mismo que sobre**asignar**. Solo asignar más de lo que entró pone "Disponible para asignar" en rojo.
+Como en YNAB, lo que gastas de más un mes **no se puede volver a usar el siguiente**. Al cerrar el mes, una categoría en negativo vuelve a Q0.00 y ese monto se **descuenta de "Disponible para asignar"** del mes siguiente (puede dejarlo en rojo: estás asignando más de lo que realmente tienes). Las categorías con saldo a favor conservan su saldo.
+
+Para evitarlo, cubre el sobregasto **dentro del mismo mes** con "Cubrir sobregastos" (o moviendo asignación de otra categoría). Una vez cerrado el mes no hay que cubrirlo otra vez: ya se descontó.
+
+Sobregasto pagado con tarjeta de crédito: hoy se trata igual que el de efectivo o débito. La deuda de tarjeta como saldo aparte queda para un trabajo futuro.
 
 ### Puesta al día con un ingreso extra (bono, etc.)
 Cuando entra dinero para "ponerte al día" y quieres que **resetee tanto el patrimonio como el arrastre del presupuesto**:
@@ -227,7 +237,7 @@ Cuando entra dinero para "ponerte al día" y quieres que **resetee tanto el patr
 1. Regístralo como **ingreso normal** (en una categoría de ingreso real, **no** en "Ajuste de patrimonio").
 2. Con eso:
    - El **patrimonio** sube por el saldo de la cuenta (vuelve hacia 0). Ejemplo: empezaste en −10,000, arrastraste −1,500 de sobregasto en dos meses (patrimonio −11,500); un extra de +11,500 (más tu ingreso normal del mes) te deja el patrimonio en el valor esperado a inicio de mes.
-   - El ingreso te da saldo en **"Disponible para asignar"** para **cubrir las categorías que quedaron en rojo** (las asignas hasta dejarlas en 0) y arrancar limpio.
+   - El ingreso (marcado **Confirmado** cuando llegue al banco) sube **"Disponible para asignar"**, que estaba reducido por el sobregasto de meses anteriores, y te devuelve a cero o a positivo para arrancar limpio.
 3. De ahí en adelante, mantén tus gastos dentro de tu ingreso mensual (eso ya es disciplina, no app 🙂).
 
 > Aparecerá como ingreso en el reporte de ingreso vs gasto, lo cual es correcto: sí recibiste ese dinero.
@@ -305,7 +315,7 @@ En Claude: **Conectores → Agregar conector personalizado**
 | `pagar_cuota_prestamo` | Separa capital (transferencia al préstamo) e interés (gasto en la categoría de pago); no deja abonar más que la deuda |
 | `crear_cuenta` / `crear_categoria` | Crea una cuenta (no préstamos) o una categoría, en un grupo que ya exista |
 
-Los guardados pasan por los mismos hooks que la app (moneda de la cuenta, signo, `tc_base`, etiquetas). Lo que se registra queda **sin confirmar** (`conciliado=false`) para que lo revises contra el banco. Editar el monto o la cuenta de un movimiento ya confirmado lo deja otra vez sin confirmar. Las fechas por defecto usan la zona UTC-6 (`MCP_TZ_OFFSET_HOURS` para cambiarla).
+Los guardados pasan por los mismos hooks que la app (moneda de la cuenta, signo, `tc_base`, etiquetas). Lo que se registra queda **sin confirmar** (`conciliado=false`) para que lo revises contra el banco. Editar el monto o la cuenta de un movimiento ya confirmado lo deja otra vez sin confirmar. Las fechas por defecto usan la zona UTC-6 (`MCP_TZ_OFFSET_HOURS` para cambiarla); el mes actual de las herramientas de presupuesto usa siempre UTC-6 (hora de Guatemala).
 
 **Los números coinciden con los de la app:** los cálculos (patrimonio, disponible para asignar, saldo por categoría, reportes) están en `pb/pb_hooks/mcp_calculos.js`, un port de `frontend/src/lib/finance.ts`. `node scripts/mcp-paridad.mjs` compara ambos con miles de casos aleatorios; si cambias uno, cambia el otro y corre ese script.
 
