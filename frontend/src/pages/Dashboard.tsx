@@ -16,6 +16,7 @@ import {
   disponibleParaAsignar,
   balancesCategoria,
   gastoAcumuladoPorDia,
+  idsExcluidas,
   convertCents,
   type SaldoCuenta,
 } from "../lib/finance";
@@ -88,11 +89,11 @@ export function Dashboard() {
   const diaHoy = Number(fechaHoy.slice(8, 10));
   const prevDate = new Date(Number(mes.slice(0, 4)), Number(mes.slice(5, 7)) - 2, 1);
   const mesPrev = ymdLocal(prevDate).slice(0, 7);
-  const excluidas = new Set(categorias.filter((c) => c.excluir_presupuesto).map((c) => c.id));
-  const disp = disponibleParaAsignar(movs, presupuestos, mes, st, excluidas);
+  const excluidas = idsExcluidas(categorias);
+  const disp = disponibleParaAsignar(movs, presupuestos, mes, st, excluidas, cuentas.data ?? []);
   const acumulado = gastoAcumuladoPorDia(movs, mes, st, excluidas);
   const acumuladoPrev = gastoAcumuladoPorDia(movs, mesPrev, st, excluidas);
-  const catGasto = new Set(categorias.filter((c) => c.tipo === "gasto" && !c.excluir_presupuesto).map((c) => c.id));
+  const catGasto = new Set(categorias.filter((c) => c.tipo === "gasto" && !excluidas.has(c.id)).map((c) => c.id));
   const asignadoMes = presupuestos
     .filter((p) => p.mes === mes && catGasto.has(p.categoria))
     .reduce((a, p) => a + p.monto, 0);

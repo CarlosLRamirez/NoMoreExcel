@@ -58,6 +58,11 @@ export function PresupuestoMovil({
                   <span className="bm-cat-sub">
                     Asignado {formatMoney(b.asignadoMes, base)} · Gastado {formatMoney(b.gastadoMes, base)}
                   </span>
+                  {b.disponible < 0 && (
+                    <span className="bm-cat-sub neg" data-testid="presupuesto-movil-aviso-sobregasto">
+                      ⚠ Sobregasto: se descontará de Disponible para asignar del mes siguiente
+                    </span>
+                  )}
                   <span className="budget-track">
                     <span
                       className={"budget-fill" + (b.disponible < 0 ? " over" : "")}

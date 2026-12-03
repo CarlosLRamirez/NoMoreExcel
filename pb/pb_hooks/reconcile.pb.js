@@ -73,6 +73,9 @@ routerAdd(
           cat.set("nombre", nombreCat);
           cat.set("tipo", tipo);
           cat.set("activa", true);
+          // Los ajustes no son ingreso ni gasto real: fuera del presupuesto. Solo en
+          // categorías nuevas; las existentes con este nombre ya se excluyen en el cálculo.
+          cat.set("excluir_presupuesto", true);
           txApp.save(cat);
         }
 

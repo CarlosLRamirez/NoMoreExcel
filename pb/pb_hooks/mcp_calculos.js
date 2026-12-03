@@ -15,6 +15,24 @@ const convertCents = (cents, from, base, tipoCambioUsd) => {
   return cents;
 };
 
+// Monto en moneda_base con el tipo de cambio del propio movimiento (costo histórico):
+// moneda base = el monto; tcBase > 0 = monto × tcBase; si no, la tasa global.
+const enBase = (monto, moneda, tcBase, monedaBase, tcGlobal) => {
+  if (moneda === monedaBase) return monto;
+  if (tcBase && tcBase > 0) return Math.round(monto * tcBase);
+  return convertCents(monto, moneda, monedaBase, tcGlobal);
+};
+const montoEnBase = (m, monedaBase, tcGlobal) => enBase(m.monto, m.moneda, m.tc_base, monedaBase, tcGlobal);
+const magnitudEnBase = (m, monedaBase, tcGlobal) => enBase(Math.abs(m.monto), m.moneda, m.tc_base, monedaBase, tcGlobal);
+
+// --------------------------- Categorías excluidas
+
+const NOMBRE_AJUSTE_CONCILIACION = "Ajuste de conciliación";
+
+// Fuera del presupuesto: marca excluir_presupuesto o la categoría de ajustes de conciliación.
+const esExcluida = (c) => !!c.excluir_presupuesto || c.nombre === NOMBRE_AJUSTE_CONCILIACION;
+const idsExcluidas = (categorias) => new Set(categorias.filter(esExcluida).map((c) => c.id));
+
 const baseDe = (settings) => (settings && settings.moneda_base) || "GTQ";
 const tcDe = (settings) => (settings && settings.tipo_cambio_usd) || 0;
 
@@ -93,15 +111,86 @@ const patrimonio = (saldos, settings, movimientos) => {
   return { porMoneda, consolidado, monedaBase, tipoCambioUsd };
 };
 
+// --------------------------- Historial por categoría (regla YNAB con reinicio)
+//   Disponible(c, k) = max(0, Disponible(c, k-1)) + Asignado(c, k) − Gastado(c, k)
+//   Sobregasto(c, k) = max(0, −Disponible(c, k)), se descuenta de "Disponible para asignar"
+//   desde el mes siguiente, una sola vez.
+
+// Devuelve un Map categoriaId -> { asignadoMes, gastadoMes, disponible, sobregastoAnterior }.
+const historialCategorias = (movimientos, presupuestos, mes, settings, cuentas) => {
+  const monedaBase = baseDe(settings);
+  const tc = tcDe(settings);
+
+  // flujo neto (asignado − gastado) por categoría y mes, solo meses ≤ mes
+  const flujos = new Map();
+  const sumar = (cat, k, v) => {
+    let f = flujos.get(cat);
+    if (!f) {
+      f = {};
+      flujos.set(cat, f);
+    }
+    f[k] = (f[k] || 0) + v;
+  };
+  const asignadoMes = {};
+  const gastadoMes = {};
+
+  presupuestos.forEach((p) => {
+    if (p.mes > mes) return;
+    sumar(p.categoria, p.mes, p.monto);
+    if (p.mes === mes) asignadoMes[p.categoria] = (asignadoMes[p.categoria] || 0) + p.monto;
+  });
+
+  const prestamos = mapaPrestamos(cuentas || []);
+  movimientos.forEach((m) => {
+    if (m.eliminado) return;
+    // gasto normal, o abono a capital de un préstamo (cuenta como gasto de su categoría)
+    const abono = abonoPrestamo(m, prestamos);
+    if (m.tipo !== "gasto" && !abono) return;
+    const k = (m.fecha || "").slice(0, 7);
+    if (!k || k > mes) return;
+    const cat = abono ? abono[0] : m.categoria;
+    const conv = magnitudEnBase(m, monedaBase, tc);
+    sumar(cat, k, -conv);
+    if (k === mes) gastadoMes[cat] = (gastadoMes[cat] || 0) + conv;
+  });
+
+  const out = new Map();
+  flujos.forEach((f, cat) => {
+    let saldo = 0;
+    let sobregastoAnterior = 0;
+    let ultimo = "";
+    Object.keys(f)
+      .sort()
+      .forEach((k) => {
+        saldo = Math.max(0, saldo) + f[k];
+        if (k < mes && saldo < 0) sobregastoAnterior -= saldo;
+        ultimo = k;
+      });
+    // sin movimiento en `mes`: el negativo del último mes ya se reinició
+    const disponible = ultimo < mes ? Math.max(0, saldo) : saldo;
+    out.set(cat, {
+      asignadoMes: asignadoMes[cat] || 0,
+      gastadoMes: gastadoMes[cat] || 0,
+      disponible: disponible,
+      sobregastoAnterior: sobregastoAnterior,
+    });
+  });
+  return out;
+};
+
 // --------------------------- Disponible para asignar (modelo YNAB)
 
-const disponibleParaAsignar = (movimientos, presupuestos, mes, settings, excluidas) => {
+// Ingresos confirmados de categorías no excluidas con mes efectivo ≤ mes − asignado de
+// categorías incluidas ≤ mes − sobregasto de categorías incluidas de meses anteriores.
+// `excluidas` sale de idsExcluidas(categorias).
+const disponibleParaAsignar = (movimientos, presupuestos, mes, settings, excluidas, cuentas) => {
   const monedaBase = baseDe(settings);
   const tc = tcDe(settings);
   const excl = excluidas || new Set();
 
-  let arrastradoIngresos = 0;
+  let ingresosAnteriores = 0;
   let ingresosMes = 0;
+  let ingresosSinConfirmarMes = 0;
   movimientos.forEach((m) => {
     if (m.eliminado || m.tipo !== "ingreso") return;
     if (excl.has(m.categoria)) return; // ingresos de categorías excluidas (ajustes)
@@ -109,62 +198,47 @@ const disponibleParaAsignar = (movimientos, presupuestos, mes, settings, excluid
     if (!f) return;
     // mes en que el ingreso queda disponible (su mes, o el siguiente si está marcado)
     const recon = m.ingreso_proximo_mes ? addMonth(f.slice(0, 7), 1) : f.slice(0, 7);
-    const conv = convertCents(m.monto, m.moneda, monedaBase, tc);
-    if (recon < mes) arrastradoIngresos += conv;
+    const conv = montoEnBase(m, monedaBase, tc);
+    if (!m.conciliado) {
+      if (recon === mes) ingresosSinConfirmarMes += conv;
+      return;
+    }
+    if (recon < mes) ingresosAnteriores += conv;
     else if (recon === mes) ingresosMes += conv;
   });
 
-  let arrastradoAsignado = 0;
+  let asignadoAnterior = 0;
   let asignadoMes = 0;
   presupuestos.forEach((p) => {
-    if (p.mes < mes) arrastradoAsignado += p.monto;
+    if (excl.has(p.categoria)) return;
+    if (p.mes < mes) asignadoAnterior += p.monto;
     else if (p.mes === mes) asignadoMes += p.monto;
   });
 
-  const arrastrado = arrastradoIngresos - arrastradoAsignado;
-  return { arrastrado, ingresosMes, asignadoMes, disponible: arrastrado + ingresosMes - asignadoMes };
+  let sobregastoAnterior = 0;
+  historialCategorias(movimientos, presupuestos, mes, settings, cuentas).forEach((h, cat) => {
+    if (!excl.has(cat)) sobregastoAnterior += h.sobregastoAnterior;
+  });
+
+  const arrastrado = ingresosAnteriores - asignadoAnterior - sobregastoAnterior;
+  return {
+    arrastrado,
+    ingresosMes,
+    asignadoMes,
+    sobregastoAnterior,
+    ingresosSinConfirmarMes,
+    disponible: arrastrado + ingresosMes - asignadoMes,
+  };
 };
 
-// --------------------------- Saldo acumulado por categoría (sinking funds)
+// --------------------------- Disponible por categoría (sinking funds)
 
-// Devuelve un objeto categoriaId -> { asignadoMes, gastadoMes, disponible }.
+// Devuelve un objeto categoriaId -> { asignadoMes, gastadoMes, disponible }, con el saldo
+// positivo arrastrado y el negativo reiniciado a 0 al cerrar cada mes.
 const balancesCategoria = (movimientos, presupuestos, mes, settings, cuentas) => {
-  const monedaBase = baseDe(settings);
-  const tc = tcDe(settings);
-
-  const cumAsignado = {};
-  const asignadoMes = {};
-  presupuestos.forEach((p) => {
-    if (p.mes <= mes) cumAsignado[p.categoria] = (cumAsignado[p.categoria] || 0) + p.monto;
-    if (p.mes === mes) asignadoMes[p.categoria] = (asignadoMes[p.categoria] || 0) + p.monto;
-  });
-
-  const prestamos = mapaPrestamos(cuentas || []);
-  const cumGastado = {};
-  const gastadoMes = {};
-  movimientos.forEach((m) => {
-    if (m.eliminado) return;
-    // gasto normal, o abono a capital de un préstamo (cuenta como gasto de su categoría)
-    const abono = abonoPrestamo(m, prestamos);
-    if (m.tipo !== "gasto" && !abono) return;
-    const mm = (m.fecha || "").slice(0, 7);
-    if (!mm || mm > mes) return;
-    const cat = abono ? abono[0] : m.categoria;
-    const conv = convertCents(Math.abs(m.monto), m.moneda, monedaBase, tc);
-    cumGastado[cat] = (cumGastado[cat] || 0) + conv;
-    if (mm === mes) gastadoMes[cat] = (gastadoMes[cat] || 0) + conv;
-  });
-
   const out = {};
-  const ids = {};
-  Object.keys(cumAsignado).forEach((k) => (ids[k] = true));
-  Object.keys(cumGastado).forEach((k) => (ids[k] = true));
-  Object.keys(ids).forEach((id) => {
-    out[id] = {
-      asignadoMes: asignadoMes[id] || 0,
-      gastadoMes: gastadoMes[id] || 0,
-      disponible: (cumAsignado[id] || 0) - (cumGastado[id] || 0),
-    };
+  historialCategorias(movimientos, presupuestos, mes, settings, cuentas).forEach((h, cat) => {
+    out[cat] = { asignadoMes: h.asignadoMes, gastadoMes: h.gastadoMes, disponible: h.disponible };
   });
   return out;
 };
@@ -182,7 +256,7 @@ const ingresoVsGastoPorMes = (movimientos, settings, excluidas) => {
     if (excl.has(m.categoria)) return; // categorías excluidas (ajustes)
     const mes = (m.fecha || "").slice(0, 7);
     if (!mes) return;
-    const base = convertCents(Math.abs(m.monto), m.moneda, monedaBase, tc);
+    const base = magnitudEnBase(m, monedaBase, tc);
     const cur = acc[mes] || { ingreso: 0, gasto: 0 };
     if (m.tipo === "ingreso") cur.ingreso += base;
     else cur.gasto += base;
@@ -204,7 +278,7 @@ const totalesPorTag = (movimientos, desde, hasta, settings) => {
     if ((desde && f < desde) || (hasta && f > hasta)) return;
     const tags = parseTags(m.tags);
     if (tags.length === 0) return;
-    const base = convertCents(Math.abs(m.monto), m.moneda, monedaBase, tc);
+    const base = magnitudEnBase(m, monedaBase, tc);
     tags.forEach((tag) => {
       const cur = acc.get(tag) || { tag: tag, ingreso: 0, gasto: 0, conteo: 0 };
       if (m.tipo === "ingreso") cur.ingreso += base;
@@ -218,6 +292,10 @@ const totalesPorTag = (movimientos, desde, hasta, settings) => {
 
 module.exports = {
   convertCents,
+  montoEnBase,
+  NOMBRE_AJUSTE_CONCILIACION,
+  esExcluida,
+  idsExcluidas,
   addMonth,
   parseTags,
   mapaPrestamos,

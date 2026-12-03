@@ -38,7 +38,13 @@ const MESES = ["2026-03", "2026-04", "2026-05", "2026-06", "2026-07", "2026-08",
 const TAGS = ["cafe", "viaje", "2026", "cumple", "negocio", "x"];
 
 function generar() {
-  const cats = Array.from({ length: 10 }, (_, i) => ({ id: "c" + i, tipo: i < 7 ? "gasto" : "ingreso", excluir_presupuesto: rnd() < 0.2 }));
+  // c6 (gasto) y c9 (ingreso) a veces son "Ajuste de conciliación": excluidas por nombre aunque no tengan la marca
+  const cats = Array.from({ length: 10 }, (_, i) => ({
+    id: "c" + i,
+    nombre: (i === 6 || i === 9) && rnd() < 0.5 ? "Ajuste de conciliación" : "Categoría " + i,
+    tipo: i < 7 ? "gasto" : "ingreso",
+    excluir_presupuesto: rnd() < 0.2,
+  }));
   const cuentas = Array.from({ length: ent(2, 6) }, (_, i) => {
     const tipo = elige(["monetaria", "ahorro", "efectivo", "tarjeta_credito", "prestamo"]);
     return {
@@ -86,8 +92,10 @@ const iteraciones = parseInt(process.argv[2] || "400", 10);
 let comparaciones = 0;
 for (let it = 0; it < iteraciones; it++) {
   const { cats, cuentas, movimientos, presupuestos, settings } = generar();
-  const excluidas = new Set(cats.filter((c) => c.excluir_presupuesto).map((c) => c.id));
   const ctx = `iteración ${it}`;
+  const excluidas = app.idsExcluidas(cats);
+  assert.deepEqual([...mcp.idsExcluidas(cats)].sort(), [...excluidas].sort(), "idsExcluidas " + ctx);
+  comparaciones += 1;
 
   // saldos y patrimonio
   const sa = app.saldosPorCuenta(cuentas, movimientos);
@@ -97,8 +105,8 @@ for (let it = 0; it < iteraciones; it++) {
 
   for (const mes of [elige(MESES), elige(MESES), "2026-11"]) {
     assert.deepEqual(
-      ordenar(mcp.disponibleParaAsignar(movimientos, presupuestos, mes, settings, excluidas)),
-      ordenar(app.disponibleParaAsignar(movimientos, presupuestos, mes, settings, excluidas)),
+      ordenar(mcp.disponibleParaAsignar(movimientos, presupuestos, mes, settings, excluidas, cuentas)),
+      ordenar(app.disponibleParaAsignar(movimientos, presupuestos, mes, settings, excluidas, cuentas)),
       "disponibleParaAsignar " + mes + " " + ctx
     );
     assert.deepEqual(

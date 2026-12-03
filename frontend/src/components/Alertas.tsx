@@ -6,7 +6,8 @@ import {
   useMovimientos,
   useSettings,
 } from "../hooks/queries";
-import { disponibleParaAsignar, gastoEnMesPorCategoria } from "../lib/finance";
+import { disponibleParaAsignar, gastoEnMesPorCategoria, idsExcluidas } from "../lib/finance";
+import { mesActualGuatemala } from "../lib/fechas";
 import { formatMoney } from "../lib/money";
 
 interface Alerta {
@@ -23,12 +24,12 @@ export function Alertas() {
   const { data: settings } = useSettings();
 
   const base = settings?.moneda_base ?? "GTQ";
-  const mes = new Date().toISOString().slice(0, 7);
+  const mes = mesActualGuatemala();
   const alertas: Alerta[] = [];
 
-  // 1) Dinero sin asignar / sobre-asignado (mes actual)
-  const excluidasIds = new Set(categorias.filter((c) => c.excluir_presupuesto).map((c) => c.id));
-  const disp = disponibleParaAsignar(movimientos, allPresupuestos, mes, settings ?? null, excluidasIds);
+  // 1) Dinero sin asignar / sobre-asignado (mes actual), con la misma regla que Presupuesto
+  const excluidasIds = idsExcluidas(categorias);
+  const disp = disponibleParaAsignar(movimientos, allPresupuestos, mes, settings ?? null, excluidasIds, cuentas);
   if (disp.disponible < 0) {
     alertas.push({
       sev: "warn",
@@ -62,7 +63,7 @@ export function Alertas() {
   );
   let sobre = 0;
   for (const c of categorias) {
-    if (c.tipo !== "gasto" || c.excluir_presupuesto) continue;
+    if (c.tipo !== "gasto" || excluidasIds.has(c.id)) continue;
     const b = budgetMap.get(c.id) ?? 0;
     const s = spentMap.get(c.id) ?? 0;
     if (b > 0 && s > b) sobre++;
