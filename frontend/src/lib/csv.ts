@@ -1,5 +1,6 @@
-import type { Cuenta, Categoria, Movimiento } from "./types";
+import type { Cuenta, Categoria, Movimiento, Settings } from "./types";
 import { centsToInput } from "./money";
+import { montoEnBase } from "./finance";
 
 // Columnas canónicas del CSV (orden fijo).
 export const CSV_COLUMNS = [
@@ -26,13 +27,23 @@ function escapeField(v: string): string {
   return s;
 }
 
-/** Exporta movimientos (no eliminados) al esquema CSV; monto como decimal legible. */
+/**
+ * Exporta movimientos (no eliminados) al esquema CSV; monto como decimal legible.
+ * Después de las columnas del esquema agrega dos de solo lectura para sumar en una hoja:
+ * `moneda` (la de la cuenta, en la que viene `monto`) y `monto_<base>` (el monto con signo
+ * en moneda base, convertido igual que el presupuesto: con el `tc_base` del movimiento).
+ * La importación lee las columnas por nombre e ignora estas dos.
+ */
 export function exportToCsv(
   movimientos: Movimiento[],
   cuentas: Map<string, Cuenta>,
-  categorias: Map<string, Categoria>
+  categorias: Map<string, Categoria>,
+  settings: Settings | null = null
 ): string {
-  const lines = [CSV_COLUMNS.join(",")];
+  const monedaBase = settings?.moneda_base ?? "GTQ";
+  const tcGlobal = settings?.tipo_cambio_usd ?? 0;
+  const colBase = "monto_" + monedaBase.toLowerCase();
+  const lines = [[...CSV_COLUMNS, "moneda", colBase].join(",")];
   for (const m of movimientos) {
     if (m.eliminado) continue;
     const fila: CsvRow = {
@@ -49,7 +60,8 @@ export function exportToCsv(
       tags: m.tags || "",
       notas: m.notas || "",
     };
-    lines.push(CSV_COLUMNS.map((c) => escapeField(fila[c])).join(","));
+    const extras = [m.moneda, centsToInput(montoEnBase(m, monedaBase, tcGlobal))];
+    lines.push([...CSV_COLUMNS.map((c) => fila[c]), ...extras].map(escapeField).join(","));
   }
   return lines.join("\n");
 }

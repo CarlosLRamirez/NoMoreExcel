@@ -8,6 +8,7 @@ import {
   useImportCsv,
   useMovimientos,
   useSaveMovimiento,
+  useSettings,
   useToggleConciliado,
   useUpdateTransfer,
   type ImportResult,
@@ -68,6 +69,7 @@ interface TransferForm {
 export function Movimientos() {
   const { data: cuentas = [] } = useCuentas();
   const { data: categorias = [] } = useCategorias();
+  const { data: settings } = useSettings();
   const { data: movimientos = [] } = useMovimientos();
   const saveMov = useSaveMovimiento();
   const delMov = useDeleteMovimiento();
@@ -450,7 +452,7 @@ export function Movimientos() {
   };
 
   const onExport = () => {
-    const csv = exportToCsv(movimientos, cuentaMap as Map<string, Cuenta>, catMap as Map<string, Categoria>);
+    const csv = exportToCsv(movimientos, cuentaMap as Map<string, Cuenta>, catMap as Map<string, Categoria>, settings ?? null);
     descargar(csv, `movimientos_${hoy()}.csv`);
   };
 
